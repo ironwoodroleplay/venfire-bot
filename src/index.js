@@ -2,7 +2,9 @@ import {moderationNames,handleModeration} from './moderation.js';
 import {handleTicketInteraction,postTicketPanel} from './tickets.js';
 import {Client,GatewayIntentBits,Events,ButtonBuilder,ButtonStyle,ActionRowBuilder,Partials,ActivityType,AuditLogEvent,EmbedBuilder} from 'discord.js';
 import {db,GUILD_ID,DISCORD_TOKEN,settings,audit,logTo,canManage,instructor,hasAllowedRole} from './common.js';
+import {createMemberRoster} from './member-roster.js';
 const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMembers,GatewayIntentBits.GuildMessages,GatewayIntentBits.GuildMessageReactions,GatewayIntentBits.GuildVoiceStates,GatewayIntentBits.MessageContent,GatewayIntentBits.GuildModeration],partials:[Partials.Message,Partials.Channel,Partials.Reaction,Partials.User]});
+const getRoster=createMemberRoster(client,GUILD_ID);
 const dateOnly=d=>new Date(d).toISOString().slice(0,10);
 const reply=(i,s)=>i.editReply({content:String(s).slice(0,1900),allowedMentions:{parse:[]}});
 async function finishGiveaway(row,reroll=false){const g=await client.guilds.fetch(GUILD_ID);const entries=await db.query('SELECT member_id FROM giveaway_entries WHERE giveaway_id=$1',[row.id]);const ids=entries.rows.map(x=>x.member_id);for(let i=ids.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[ids[i],ids[j]]=[ids[j],ids[i]];}const winners=ids.slice(0,row.winner_count);if(!reroll)await db.query('UPDATE giveaways SET ended=TRUE,winners=$2 WHERE id=$1',[row.id,JSON.stringify(winners)]);else await db.query('UPDATE giveaways SET winners=$2 WHERE id=$1',[row.id,JSON.stringify(winners)]);const ch=await g.channels.fetch(row.channel_id).catch(()=>null);if(ch?.isTextBased())await ch.send({content:`Giveaway #${row.id} ${reroll?'rerolled':'ended'}: **${row.prize}**\nWinners: ${winners.length?winners.map(id=>`<@${id}>`).join(', '):'No entries'}`,allowedMentions:{users:winners}});await audit(null,reroll?'giveaway.reroll':'giveaway.end',{id:row.id,winners});await eventLog(g,'giveaway',reroll?'Giveaway rerolled':'Giveaway ended',`#${row.id}: ${row.prize} | Winners: ${winners.join(', ')||'None'}`);return winners;}
@@ -11,8 +13,9 @@ async function tick(){try{const r=await db.query('SELECT * FROM giveaways WHERE 
 // Includes members with zero activity; excludes bot accounts.
 async function archiveQuotaCycle(cx, s, zone, endedAt) {
  const guild=await client.guilds.fetch(GUILD_ID);
- const members=await guild.members.fetch();
- const ids=[...members.values()].filter(m=>!m.user.bot).map(m=>m.id);
+ const roster=await getRoster(guild,true);
+ if(!roster)throw Error('Guild roster unavailable');
+ const ids=[...roster].filter(([,human])=>human).map(([id])=>id);
  const prior=await cx.query('SELECT started_at FROM quota_cycles WHERE guild_id=$1 FOR UPDATE',[GUILD_ID]);
  const start=prior.rows[0]?.started_at || new Date(endedAt.getTime()-(s.quotaPeriod==='monthly'?31:7)*86400000);
  const startAt=new Date(start);
@@ -82,21 +85,24 @@ async function syncLoaRoles(){
  const guild=await client.guilds.fetch(GUILD_ID);
  const role=await guild.roles.fetch(roleId).catch(()=>null);
  if(!role){console.error('[LOA roles] Configured role not found:',roleId);return;}
- const rows=await db.query(`SELECT member_id,BOOL_OR(status='approved' AND start_date<=CURRENT_DATE AND end_date>=CURRENT_DATE) AS active
- FROM loa_requests WHERE guild_id=$1 AND status IN ('approved','ended') GROUP BY member_id`,[GUILD_ID]);
- const active=new Set(rows.rows.filter(x=>x.active).map(x=>x.member_id));
- // Include holders of the role even if they no longer have an active request.
- const members=await guild.members.fetch();
- for(const member of members.values()){
-  if(member.user.bot)continue;
-  const shouldHave=active.has(member.id);
-  const hasRole=member.roles.cache.has(roleId);
-  if(shouldHave===hasRole)continue;
+ const roster=await getRoster(guild);
+ if(!guild.available)return;
+ const rows=await db.query(`SELECT DISTINCT member_id FROM loa_requests
+ WHERE guild_id=$1 AND status='approved' AND start_date<=CURRENT_DATE AND end_date>=CURRENT_DATE`,[GUILD_ID]);
+ const active=new Set(rows.rows.map(x=>x.member_id));
+ const candidates=new Set([...active,...role.members.keys()]);
+ for(const id of candidates){
   try{
+   const cached=guild.members.cache.get(id);
+   if(!cached&&roster&&!roster.has(id))continue;
+   const member=cached||await guild.members.fetch(id);
+   if(member.user.bot)continue;
+   const shouldHave=active.has(id);
+   if(shouldHave===member.roles.cache.has(roleId))continue;
    if(shouldHave)await member.roles.add(roleId,'Approved active LOA');
    else await member.roles.remove(roleId,'LOA ended or expired');
    console.log(`[LOA roles] ${shouldHave?'Assigned':'Removed'} ${roleId} for ${member.id}`);
-  }catch(e){console.error(`[LOA roles] Could not update ${member.id}:`,e);}
+  }catch(e){if(e.code!==10007)console.error(`[LOA roles] Could not update ${id}:`,e);}
  }
 }
 let loaSyncRunning=false;
@@ -172,16 +178,12 @@ client.on(Events.GuildMemberRemove,m=>{void (async()=>{const actor=await auditAc
 let presenceIndex=0;
 let lastPresenceConfig=null;
 let presenceConfigFetchedAt=0;
-let humanMemberCount=null;
-let humanMemberCountFetchedAt=0;
 async function getHumanMemberCount(guild){
- if(humanMemberCount===null||Date.now()-humanMemberCountFetchedAt>=60000){
-  // Fetch the full member list, not just cached users.
-  const members=await guild.members.fetch();
-  humanMemberCount=members.filter(member=>!member.user.bot).size;
-  humanMemberCountFetchedAt=Date.now();
- }
- return humanMemberCount;
+ const roster=await getRoster(guild);
+ if(!roster)return undefined;
+ let count=0;
+ for(const human of roster.values())if(human)count++;
+ return count;
 }
 async function updateBotPresence(){
  try {
@@ -193,7 +195,9 @@ async function updateBotPresence(){
   }
   const cfg=lastPresenceConfig;
   const count=await getHumanMemberCount(guild);
-  const statuses=[`${count.toLocaleString('en-US')} members`, ...[cfg.botStatusOne,cfg.botStatusTwo].filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim().slice(0,128))];
+  const statuses=[cfg.botStatusOne,cfg.botStatusTwo].filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim().slice(0,128));
+  if(count!==undefined)statuses.unshift(`${count.toLocaleString('en-US')} members`);
+  if(!statuses.length)return;
   const activity=statuses[presenceIndex%statuses.length];
   presenceIndex=(presenceIndex+1)%statuses.length;
   await client.user.setPresence({status:'online',activities:[{name:activity,type:ActivityType.Watching}]});
